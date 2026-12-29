@@ -1,0 +1,344 @@
+/**
+ * Markes Fiscal Gateway (NFS-e Nacional)
+ * ------------------------------------------------------------
+ * O runtime do Base44 nao abre TLS com certificado de cliente, entao a
+ * emissao passa por este servico: o app envia os dados da nota e o
+ * certificado A1; aqui a DPS e montada, assinada (XMLDSig RSA-SHA256),
+ * comprimida e transmitida a Sefin Nacional por mTLS.
+ *
+ * Rotas
+ *   GET  /health
+ *   POST /certificado/validar      { pfx_base64, senha }
+ *   POST /nfse/emitir              { ambiente, empresa, nota, tomador, servico, valores, certificado }
+ *   GET  /nfse/:chave?ambiente=    consulta a nota
+ *   POST /nfse/cancelar            { ambiente, chave, motivo, certificado }
+ *   GET  /parametros/:ibge?ambiente=
+ */
+const express = require("express");
+const https = require("https");
+const zlib = require("zlib");
+const crypto = require("crypto");
+const forge = require("node-forge");
+
+const app = express();
+app.use(express.json({ limit: "12mb" }));
+// --- autenticacao simples por chave (x-api-key) ---
+const API_KEY = process.env.GATEWAY_API_KEY || "";
+app.use((req, res, next) => {
+  if (!API_KEY) return next();
+  if (req.path === "/health") return next();
+  const k = req.get("x-api-key") || "";
+  if (k !== API_KEY) return res.status(401).json({ error: "nao autorizado" });
+  next();
+});
+
+
+const AMBIENTES = {
+  restrita: "https://sefin.producaorestrita.nfse.gov.br/API/SefinNacional",
+  producao: "https://sefin.nfse.gov.br/SefinNacional",
+  producao_v2: "https://sefin.nfse.gov.br/v2",
+  producao_api: "https://sefin.nfse.gov.br/API/SefinNacional",
+};
+
+const DS = "http://www.w3.org/2000/09/xmldsig#";
+const C14N = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
+const ENVELOPED = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+const RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+const SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256";
+
+/* ------------------------------------------------------------------ */
+/* certificado                                                         */
+/* ------------------------------------------------------------------ */
+function abrirCertificado(pfxBase64, senha) {
+  const der = Buffer.from(pfxBase64, "base64");
+  const asn1 = forge.asn1.fromDer(der.toString("binary"));
+  const p12 = forge.pkcs12.pkcs12FromAsn1(asn1, senha);
+
+  const bags = p12.getBags({ bagType: forge.pki.oids.certBag });
+  const certBags = bags[forge.pki.oids.certBag] || [];
+  if (!certBags.length) throw new Error("PFX sem certificado");
+
+  // o certificado da folha e o que tem o CNPJ no CN e nao e CA
+  const folha =
+    certBags.find((b) => {
+      const cn = b.cert.subject.getField("CN");
+      return cn && /:\d{14}$/.test(cn.value);
+    }) || certBags[0];
+
+  const chaveBags = p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag });
+  const chave =
+    (chaveBags[forge.pki.oids.pkcs8ShroudedKeyBag] || [])[0] ||
+    (p12.getBags({ bagType: forge.pki.oids.keyBag })[forge.pki.oids.keyBag] || [])[0];
+  if (!chave) throw new Error("PFX sem chave privada");
+
+  const cn = (folha.cert.subject.getField("CN") || {}).value || "";
+  const cnpj = (cn.match(/:(\d{14})$/) || [])[1] || null;
+  const nome = cn.replace(/:\d{14}$/, "").replace(/^\d{8}\s+/, "");
+
+  return {
+    pfx: der,
+    senha,
+    certPem: forge.pki.certificateToPem(folha.cert),
+    certDerB64: Buffer.from(forge.asn1.toDer(forge.pki.certificateToAsn1(folha.cert)).getBytes(), "binary").toString("base64"),
+    chavePem: forge.pki.privateKeyToPem(chave.key),
+    titular: nome,
+    cnpj,
+    validade: folha.cert.validity.notAfter.toISOString().slice(0, 10),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* XML da DPS                                                          */
+/* ------------------------------------------------------------------ */
+function soDigitos(v) {
+  return String(v || "").replace(/\D/g, "");
+}
+
+function montarDps(dados) {
+  const { empresa, nota, tomador, servico, valores } = dados;
+  const ibge = soDigitos(empresa.codigo_municipio_ibge);
+  const cnpj = soDigitos(empresa.cnpj);
+  const serie = String(nota.serie || "1").padStart(5, "0");
+  const numero = String(nota.numero || 1).padStart(15, "0");
+  const tipoInsc = cnpj.length === 14 ? "2" : "1";
+  const inscricao = cnpj.length === 14 ? cnpj : cnpj.padStart(14, "0");
+  const id = `DPS${ibge}${tipoInsc}${inscricao}${serie}${numero}`;
+
+  const agora = new Date(Date.now() - 3 * 3600 * 1000 - 120 * 1000);
+  const dhEmi = agora.toISOString().slice(0, 19) + "-03:00";
+  const dCompet = (nota.competencia || agora.toISOString().slice(0, 10));
+
+  const optante = Number(empresa.op_simples_nacional ?? 1); // 1 nao, 2 MEI, 3 ME/EPP
+  const regimeEspecial = Number(empresa.regime_especial ?? 0);
+
+  const tomaDoc = soDigitos(tomador.documento);
+  const tomaTag = tomaDoc.length === 14 ? "CNPJ" : "CPF";
+  const tomaTagDest = tomaDoc.length === 14 ? "CNPJ" : "CPF";
+
+  const imPrest = empresa.inscricao_municipal
+    ? `<IM>${empresa.inscricao_municipal}</IM>`
+    : "";
+
+  const endPrest =
+    `<end><endNac><cMun>${ibge}</cMun><CEP>${soDigitos(empresa.cep)}</CEP></endNac>` +
+    `<xLgr>${esc(empresa.logradouro || "Rua")}</xLgr><nro>${esc(empresa.numero || "S/N")}</nro>` +
+    `<xBairro>${esc(empresa.bairro || "Centro")}</xBairro></end>`;
+
+  const tribISSQN = Number(valores.trib_issqn ?? 1); // 1 tributavel
+  const retISSQN = Number(valores.ret_issqn ?? 1); // 1 nao retido
+  const aliquota =
+    valores.aliquota != null && optante !== 2
+      ? `<pAliq>${Number(valores.aliquota).toFixed(2)}</pAliq>`
+      : "";
+
+  const valor = Number(valores.valor_servico || 0).toFixed(2);
+
+  return `<?xml version="1.0" encoding="UTF-8"?><DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.02"><infDPS Id="${id}"><tpAmb>${dados.tpAmb}</tpAmb><dhEmi>${dhEmi}</dhEmi><verAplic>NotaDireta-1.0</verAplic><serie>${String(
+    nota.serie || "1"
+  )}</serie><nDPS>${Number(nota.numero || 1)}</nDPS><dCompet>${dCompet}</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>${ibge}</cLocEmi><prest><CNPJ>${cnpj}</CNPJ>${imPrest}<regTrib><opSimpNac>${optante}</opSimpNac><regEspTrib>${regimeEspecial}</regEspTrib></regTrib></prest><toma><${tomaTag}>${tomaDoc}</${tomaTag}><xNome>${esc(
+    tomador.nome
+  )}</xNome></toma><indDest>0</indDest><serv><locPrest><cLocPrestacao>${ibge}</cLocPrestacao></locPrest><cServ><cTribNac>${
+    servico.codigo_tributacao_nacional
+  }</cTribNac><xDescServ>${esc(servico.descricao)}</xDescServ>${
+    servico.codigo_nbs ? `<cNBS>${servico.codigo_nbs}</cNBS>` : ""
+  }</cServ></serv><valores><vServPrest><vServ>${valor}</vServ></vServPrest><trib><tribMun><tribISSQN>${tribISSQN}</tribISSQN><tpRetISSQN>${retISSQN}</tpRetISSQN>${aliquota}</tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>`;
+}
+
+function esc(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+/* ------------------------------------------------------------------ */
+/* assinatura XMLDSig (sem prefixo de namespace)                       */
+/* ------------------------------------------------------------------ */
+function canonizarInfDps(xml) {
+  // o infDPS e o unico filho do DPS: recortar e canonicalizar de forma
+  // deterministica (sem declaracao, sem espacos entre tags)
+  const inicio = xml.indexOf("<infDPS");
+  const fim = xml.indexOf("</infDPS>") + "</infDPS>".length;
+  const trecho = xml.slice(inicio, fim);
+  return `<infDPS xmlns="http://www.sped.fazenda.gov.br/nfse"${trecho.slice("<infDPS".length)}`;
+}
+
+function assinarDps(xml, cert) {
+  const idMatch = xml.match(/<infDPS Id="([^"]+)"/);
+  const id = idMatch[1];
+
+  const inf = canonizarInfDps(xml);
+  const digest = crypto.createHash("sha256").update(inf, "utf8").digest("base64");
+
+  const signedInfo =
+    `<SignedInfo xmlns="${DS}">` +
+    `<CanonicalizationMethod Algorithm="${C14N}"></CanonicalizationMethod>` +
+    `<SignatureMethod Algorithm="${RSA_SHA256}"></SignatureMethod>` +
+    `<Reference URI="#${id}">` +
+    `<Transforms><Transform Algorithm="${ENVELOPED}"></Transform>` +
+    `<Transform Algorithm="${C14N}"></Transform></Transforms>` +
+    `<DigestMethod Algorithm="${SHA256}"></DigestMethod>` +
+    `<DigestValue>${digest}</DigestValue></Reference></SignedInfo>`;
+
+  const assinatura = crypto
+    .createSign("RSA-SHA256")
+    .update(signedInfo, "utf8")
+    .sign(cert.chavePem, "base64");
+
+  const bloco =
+    `<Signature xmlns="${DS}">${signedInfo}` +
+    `<SignatureValue>${assinatura}</SignatureValue>` +
+    `<KeyInfo><X509Data><X509Certificate>${cert.certDerB64}</X509Certificate></X509Data></KeyInfo></Signature>`;
+
+  return xml.replace("</DPS>", bloco + "</DPS>");
+}
+
+/* ------------------------------------------------------------------ */
+/* transporte mTLS                                                     */
+/* ------------------------------------------------------------------ */
+function chamar(ambiente, metodo, caminho, corpo, cert) {
+  const base = new URL(AMBIENTES[ambiente] || AMBIENTES.restrita);
+  const payload = corpo ? Buffer.from(JSON.stringify(corpo), "utf8") : null;
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        host: base.host,
+        path: base.pathname + caminho,
+        method: metodo,
+        pfx: cert.pfx,
+        passphrase: cert.senha,
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...(payload ? { "Content-Length": payload.length } : {}),
+        },
+        timeout: 60000,
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => {
+          let json = null;
+          try {
+            json = JSON.parse(data);
+          } catch (_) {
+            json = { raw: data.slice(0, 500) };
+          }
+          resolve({ status: res.statusCode, body: json });
+        });
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error("timeout na Sefin")));
+    req.on("error", reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* rotas                                                               */
+/* ------------------------------------------------------------------ */
+app.get("/health", (_req, res) =>
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.0.0", ambientes: Object.keys(AMBIENTES) })
+);
+
+app.post("/certificado/validar", (req, res) => {
+  try {
+    const { pfx_base64, senha } = req.body || {};
+    const c = abrirCertificado(pfx_base64, senha);
+    res.json({ ok: true, titular: c.titular, cnpj: c.cnpj, validade: c.validade });
+  } catch (e) {
+    res.status(400).json({ ok: false, erro: "Certificado invalido ou senha incorreta", detalhe: e.message });
+  }
+});
+
+app.post("/debug/dps", (req, res) => {
+  try {
+    const body = req.body || {};
+    const cert = abrirCertificado(body.certificado.pfx_base64, body.certificado.senha);
+    const xml = montarDps({ ...body, tpAmb: "2" });
+    res.type("application/xml").send(assinarDps(xml, cert));
+  } catch (e) {
+    res.status(500).json({ erro: e.message });
+  }
+});
+
+app.post("/nfse/emitir", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const ambiente = Object.keys(AMBIENTES).includes(body.ambiente) ? body.ambiente : "restrita";
+    const cert = abrirCertificado(body.certificado.pfx_base64, body.certificado.senha);
+
+    const xml = montarDps({ ...body, tpAmb: ambiente.startsWith("producao") ? "1" : "2" });
+    const assinado = assinarDps(xml, cert);
+    const pacote = zlib.gzipSync(Buffer.from(assinado, "utf8")).toString("base64");
+
+    const r = await chamar(ambiente, "POST", "/nfse", { dpsXmlGZipB64: pacote }, cert);
+
+    if (r.status === 201 && r.body && r.body.nfseXmlGZipB64) {
+      const notaXml = zlib.gunzipSync(Buffer.from(r.body.nfseXmlGZipB64, "base64")).toString("utf8");
+      return res.json({
+        ok: true,
+        ambiente,
+        chave_acesso: r.body.chaveAcesso,
+        id_dps: r.body.idDps,
+        processado_em: r.body.dataHoraProcessamento,
+        xml_nota: notaXml,
+      });
+    }
+    res.status(r.status === 201 ? 400 : r.status).json({
+      ok: false,
+      ambiente,
+      status: r.status,
+      erros: (r.body && r.body.erros) || [],
+      retorno: r.body,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
+app.get("/nfse/:chave", async (req, res) => {
+  try {
+    const { ambiente = "restrita" } = req.query;
+    const cert = abrirCertificado(req.query.pfx_base64, req.query.senha);
+    const r = await chamar(ambiente, "GET", `/nfse/${req.params.chave}`, null, cert);
+    res.status(r.status).json(r.body);
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
+app.post("/nfse/cancelar", async (req, res) => {
+  try {
+    const { ambiente = "restrita", chave, motivo, codigo_motivo = "1" } = req.body || {};
+    const cert = abrirCertificado(req.body.certificado.pfx_base64, req.body.certificado.senha);
+    const evento = {
+      pedRegEvento: {
+        versao: "1.02",
+        infPedReg: { chNFSe: chave, tpEvento: "101101", cMotivo: codigo_motivo, xMotivo: motivo },
+      },
+    };
+    const r = await chamar(ambiente, "POST", `/nfse/${chave}/eventos`, evento, cert);
+    res.status(r.status).json(r.body);
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
+app.get("/parametros/:ibge", async (req, res) => {
+  try {
+    const { ambiente = "restrita" } = req.query;
+    const cert = abrirCertificado(req.query.pfx_base64, req.query.senha);
+    const r = await chamar(ambiente, "GET", `/ParametrosMunicipais?codigoMunicipio=${req.params.ibge}`, null, cert);
+    res.status(r.status).json(r.body);
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
+const PORT = process.env.PORT || 8090;
+app.listen(PORT, () => console.log(`markes-fiscal-gateway ouvindo na porta ${PORT}`));
