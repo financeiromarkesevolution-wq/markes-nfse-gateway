@@ -49,7 +49,16 @@ const SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256";
 
 /* ------------------------------------------------------------------ */
 /* certificado                                                         */
-const PFX_ENV = process.env.NFE_PFX_BASE64 || ((process.env.NFE_PFX_B64_1 || "") + (process.env.NFE_PFX_B64_2 || "") + (process.env.NFE_PFX_B64_3 || ""));
+const fs = require("fs");
+const PFX_FILE = process.env.NFE_PFX_FILE || "/etc/secrets/certificado.pfx.b64";
+let PFX_ENV = process.env.NFE_PFX_BASE64 || ((process.env.NFE_PFX_B64_1 || "") + (process.env.NFE_PFX_B64_2 || "") + (process.env.NFE_PFX_B64_3 || ""));
+if (!PFX_ENV) {
+  try {
+    if (fs.existsSync(PFX_FILE)) PFX_ENV = fs.readFileSync(PFX_FILE, "utf8").trim();
+  } catch (e) {
+    console.log("nao foi possivel ler o arquivo do certificado:", e.message);
+  }
+}
 const SENHA_ENV = process.env.NFE_PFX_SENHA || "";
 
 /* usa o certificado enviado no pedido ou, se nao vier, o configurado no
@@ -63,7 +72,8 @@ function certDoPedido(certificado) {
 
 /* ------------------------------------------------------------------ */
 function abrirCertificado(pfxBase64, senha) {
-  const der = Buffer.from(pfxBase64, "base64");
+  let der = Buffer.from(pfxBase64, "base64");
+  if (der.length > 2 && der[0] === 0x1f && der[1] === 0x8b) der = zlib.gunzipSync(der);
   const asn1 = forge.asn1.fromDer(der.toString("binary"));
   const p12 = forge.pkcs12.pkcs12FromAsn1(asn1, senha);
 
