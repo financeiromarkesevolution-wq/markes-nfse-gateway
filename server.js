@@ -8,6 +8,7 @@
  *
  * Rotas
  *   GET  /health
+ *   GET  /certificado/atual        certificado configurado no gateway (env)
  *   POST /certificado/validar      { pfx_base64, senha }
  *   POST /nfse/emitir              { ambiente, empresa, nota, tomador, servico, valores, certificado }
  *   GET  /nfse/:chave?ambiente=    consulta a nota
@@ -48,6 +49,18 @@ const SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256";
 
 /* ------------------------------------------------------------------ */
 /* certificado                                                         */
+const PFX_ENV = process.env.NFE_PFX_BASE64 || ((process.env.NFE_PFX_B64_1 || "") + (process.env.NFE_PFX_B64_2 || "") + (process.env.NFE_PFX_B64_3 || ""));
+const SENHA_ENV = process.env.NFE_PFX_SENHA || "";
+
+/* usa o certificado enviado no pedido ou, se nao vier, o configurado no
+   gateway por variavel de ambiente (NFE_PFX_BASE64 / NFE_PFX_SENHA) */
+function certDoPedido(certificado) {
+  const pfx = (certificado && certificado.pfx_base64) || PFX_ENV;
+  const senha = (certificado && certificado.senha) || SENHA_ENV;
+  if (!pfx) throw new Error("certificado nao enviado e nenhum certificado configurado no gateway");
+  return abrirCertificado(pfx, senha);
+}
+
 /* ------------------------------------------------------------------ */
 function abrirCertificado(pfxBase64, senha) {
   const der = Buffer.from(pfxBase64, "base64");
@@ -242,7 +255,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.0.0", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.1.0", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
@@ -255,10 +268,20 @@ app.post("/certificado/validar", (req, res) => {
   }
 });
 
+app.get("/certificado/atual", (_req, res) => {
+  if (!PFX_ENV) return res.json({ ok: false, configurado: false });
+  try {
+    const c = abrirCertificado(PFX_ENV, SENHA_ENV);
+    res.json({ ok: true, configurado: true, titular: c.titular, cnpj: c.cnpj, validade: c.validade });
+  } catch (e) {
+    res.status(500).json({ ok: false, configurado: true, erro: e.message });
+  }
+});
+
 app.post("/debug/dps", (req, res) => {
   try {
     const body = req.body || {};
-    const cert = abrirCertificado(body.certificado.pfx_base64, body.certificado.senha);
+    const cert = certDoPedido(body.certificado);
     const xml = montarDps({ ...body, tpAmb: "2" });
     res.type("application/xml").send(assinarDps(xml, cert));
   } catch (e) {
@@ -270,7 +293,7 @@ app.post("/nfse/emitir", async (req, res) => {
   try {
     const body = req.body || {};
     const ambiente = Object.keys(AMBIENTES).includes(body.ambiente) ? body.ambiente : "restrita";
-    const cert = abrirCertificado(body.certificado.pfx_base64, body.certificado.senha);
+    const cert = certDoPedido(body.certificado);
 
     const xml = montarDps({ ...body, tpAmb: ambiente.startsWith("producao") ? "1" : "2" });
     const assinado = assinarDps(xml, cert);
@@ -304,7 +327,7 @@ app.post("/nfse/emitir", async (req, res) => {
 app.get("/nfse/:chave", async (req, res) => {
   try {
     const { ambiente = "restrita" } = req.query;
-    const cert = abrirCertificado(req.query.pfx_base64, req.query.senha);
+    const cert = certDoPedido(req.query);
     const r = await chamar(ambiente, "GET", `/nfse/${req.params.chave}`, null, cert);
     res.status(r.status).json(r.body);
   } catch (e) {
@@ -315,7 +338,7 @@ app.get("/nfse/:chave", async (req, res) => {
 app.post("/nfse/cancelar", async (req, res) => {
   try {
     const { ambiente = "restrita", chave, motivo, codigo_motivo = "1" } = req.body || {};
-    const cert = abrirCertificado(req.body.certificado.pfx_base64, req.body.certificado.senha);
+    const cert = certDoPedido(req.body.certificado);
     const evento = {
       pedRegEvento: {
         versao: "1.02",
@@ -332,7 +355,7 @@ app.post("/nfse/cancelar", async (req, res) => {
 app.get("/parametros/:ibge", async (req, res) => {
   try {
     const { ambiente = "restrita" } = req.query;
-    const cert = abrirCertificado(req.query.pfx_base64, req.query.senha);
+    const cert = certDoPedido(req.query);
     const r = await chamar(ambiente, "GET", `/ParametrosMunicipais?codigoMunicipio=${req.params.ibge}`, null, cert);
     res.status(r.status).json(r.body);
   } catch (e) {
