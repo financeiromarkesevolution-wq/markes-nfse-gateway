@@ -585,7 +585,7 @@ app.post("/nfse/pdf", async (req, res) => {
   try {
     const { ambiente = "producao", chave } = req.body || {};
     if (!chave) return res.status(400).json({ ok: false, erro: "chave obrigatoria" });
-    const cert = certDoPedido(req.body);
+    const cert = certDoPedido((req.body || {}).certificado || req.body || {});
     const r = await chamar(ambiente, "GET", `/nfse/${chave}`, null, cert);
     const corpo = r.body || {};
     if (!corpo.nfseXmlGZipB64) {
