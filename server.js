@@ -113,6 +113,20 @@ function abrirCertificado(pfxBase64, senha) {
 /* ------------------------------------------------------------------ */
 /* XML da DPS                                                          */
 /* ------------------------------------------------------------------ */
+function normalizarData(v) {
+  const s = String(v || "").trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  let m = s.match(/^(\d{4})-(\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-01`;
+  m = s.match(/^(\d{2})\/(\d{4})$/);
+  if (m) return `${m[2]}-${m[1]}-01`;
+  m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  m = s.match(/^(\d{4})\/(\d{2})\/(\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  return "";
+}
+
 function soDigitos(v) {
   return String(v || "").replace(/\D/g, "");
 }
@@ -147,7 +161,7 @@ function montarDps(dados) {
 
   const agora = new Date(Date.now() - 3 * 3600 * 1000 - 120 * 1000);
   const dhEmi = agora.toISOString().slice(0, 19) + "-03:00";
-  const dCompet = (nota.competencia || agora.toISOString().slice(0, 10));
+  const dCompet = normalizarData(nota.competencia || nota.data_competencia || nota.competencia_mes) || agora.toISOString().slice(0, 10);
 
   const optante = Number(empresa.op_simples_nacional ?? PREST_PADRAO.op_simples_nacional); // 1 nao, 2 MEI, 3 ME/EPP
   const regimeEspecial = Number(empresa.regime_especial ?? PREST_PADRAO.regime_especial);
@@ -177,7 +191,7 @@ function montarDps(dados) {
   return `<?xml version="1.0" encoding="UTF-8"?><DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="1.02"><infDPS Id="${id}"><tpAmb>${dados.tpAmb}</tpAmb><dhEmi>${dhEmi}</dhEmi><verAplic>NotaDireta-1.0</verAplic><serie>${String(
     nota.serie || "1"
   )}</serie><nDPS>${Number(nota.numero || 1)}</nDPS><dCompet>${dCompet}</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>${ibge}</cLocEmi><prest><CNPJ>${cnpj}</CNPJ>${imPrest}<regTrib><opSimpNac>${optante}</opSimpNac><regEspTrib>${regimeEspecial}</regEspTrib></regTrib></prest><toma><${tomaTag}>${tomaDoc}</${tomaTag}><xNome>${esc(
-    tomador.nome
+    tomador.nome || tomador.name || tomador.razao_social || tomador.nome_completo || ""
   )}</xNome></toma><indDest>0</indDest><serv><locPrest><cLocPrestacao>${ibge}</cLocPrestacao></locPrest><cServ><cTribNac>${
     (servico.codigo_tributacao_nacional || servico.fiscal_code)
   }</cTribNac><xDescServ>${esc(servico.descricao || servico.fiscal_description || "Prestacao de servicos")}</xDescServ>${
@@ -283,7 +297,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.0", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.1", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
