@@ -36,7 +36,7 @@ app.use((req, res, next) => {
 
 const AMBIENTES = {
   restrita: "https://sefin.producaorestrita.nfse.gov.br/API/SefinNacional",
-  producao: "https://sefin.nfse.gov.br/SefinNacional",
+  producao: "https://sefin.nfse.gov.br/v2",
   producao_v2: "https://sefin.nfse.gov.br/v2",
   producao_api: "https://sefin.nfse.gov.br/API/SefinNacional",
 };
@@ -265,7 +265,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.1.0", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.2.0", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
