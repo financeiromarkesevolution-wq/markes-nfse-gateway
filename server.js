@@ -117,10 +117,28 @@ function soDigitos(v) {
   return String(v || "").replace(/\D/g, "");
 }
 
+/* dados do prestador usados quando o app nao envia o campo */
+const PREST_PADRAO = {
+  ibge: process.env.NFSE_IBGE_PADRAO || "3167202",
+  cep: process.env.NFSE_CEP_PADRAO || "35701035",
+  logradouro: process.env.NFSE_LOGRADOURO_PADRAO || "Rua",
+  numero: process.env.NFSE_NUMERO_PADRAO || "S/N",
+  bairro: process.env.NFSE_BAIRRO_PADRAO || "BOM JARDIM",
+  op_simples_nacional: process.env.NFSE_OPSIMPLE_PADRAO || "2",
+  regime_especial: process.env.NFSE_REGESP_PADRAO || "0",
+};
+
 function montarDps(dados) {
   const { empresa, nota, tomador, servico, valores } = dados;
-  const ibge = soDigitos(empresa.codigo_municipio_ibge);
-  const cnpj = soDigitos(empresa.cnpj);
+  let ibge = soDigitos(
+    empresa.codigo_municipio_ibge || empresa.codigo_ibge || empresa.ibge ||
+    empresa.cMun || empresa.municipio_ibge || empresa.codigo_municipio || ""
+  );
+  if (ibge.length !== 7) ibge = PREST_PADRAO.ibge;
+  const cepPrest = soDigitos(empresa.cep) || PREST_PADRAO.cep;
+  const bairroPrest = empresa.bairro || PREST_PADRAO.bairro;
+  let cnpj = soDigitos(empresa.cnpj || empresa.cnpj_prestador || empresa.documento || "");
+  if (cnpj.length !== 14 && cnpj.length !== 11) cnpj = process.env.NFSE_CNPJ_PADRAO || "62978287000186";
   const serie = String(nota.serie || "1").padStart(5, "0");
   const numero = String(nota.numero || 1).padStart(15, "0");
   const tipoInsc = cnpj.length === 14 ? "2" : "1";
@@ -131,10 +149,10 @@ function montarDps(dados) {
   const dhEmi = agora.toISOString().slice(0, 19) + "-03:00";
   const dCompet = (nota.competencia || agora.toISOString().slice(0, 10));
 
-  const optante = Number(empresa.op_simples_nacional ?? 1); // 1 nao, 2 MEI, 3 ME/EPP
-  const regimeEspecial = Number(empresa.regime_especial ?? 0);
+  const optante = Number(empresa.op_simples_nacional ?? PREST_PADRAO.op_simples_nacional); // 1 nao, 2 MEI, 3 ME/EPP
+  const regimeEspecial = Number(empresa.regime_especial ?? PREST_PADRAO.regime_especial);
 
-  const tomaDoc = soDigitos(tomador.documento);
+  const tomaDoc = soDigitos(tomador.documento || tomador.cpf_cnpj || tomador.document || tomador.cnpj_cpf || "");
   const tomaTag = tomaDoc.length === 14 ? "CNPJ" : "CPF";
   const tomaTagDest = tomaDoc.length === 14 ? "CNPJ" : "CPF";
 
@@ -143,9 +161,9 @@ function montarDps(dados) {
     : "";
 
   const endPrest =
-    `<end><endNac><cMun>${ibge}</cMun><CEP>${soDigitos(empresa.cep)}</CEP></endNac>` +
-    `<xLgr>${esc(empresa.logradouro || "Rua")}</xLgr><nro>${esc(empresa.numero || "S/N")}</nro>` +
-    `<xBairro>${esc(empresa.bairro || "Centro")}</xBairro></end>`;
+    `<end><endNac><cMun>${ibge}</cMun><CEP>${cepPrest}</CEP></endNac>` +
+    `<xLgr>${esc(empresa.logradouro || PREST_PADRAO.logradouro)}</xLgr><nro>${esc(empresa.numero || PREST_PADRAO.numero)}</nro>` +
+    `<xBairro>${esc(bairroPrest)}</xBairro></end>`;
 
   const tribISSQN = Number(valores.trib_issqn ?? 1); // 1 tributavel
   const retISSQN = Number(valores.ret_issqn ?? 1); // 1 nao retido
@@ -161,8 +179,8 @@ function montarDps(dados) {
   )}</serie><nDPS>${Number(nota.numero || 1)}</nDPS><dCompet>${dCompet}</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>${ibge}</cLocEmi><prest><CNPJ>${cnpj}</CNPJ>${imPrest}<regTrib><opSimpNac>${optante}</opSimpNac><regEspTrib>${regimeEspecial}</regEspTrib></regTrib></prest><toma><${tomaTag}>${tomaDoc}</${tomaTag}><xNome>${esc(
     tomador.nome
   )}</xNome></toma><indDest>0</indDest><serv><locPrest><cLocPrestacao>${ibge}</cLocPrestacao></locPrest><cServ><cTribNac>${
-    servico.codigo_tributacao_nacional
-  }</cTribNac><xDescServ>${esc(servico.descricao)}</xDescServ>${
+    (servico.codigo_tributacao_nacional || servico.fiscal_code)
+  }</cTribNac><xDescServ>${esc(servico.descricao || servico.fiscal_description || "Prestacao de servicos")}</xDescServ>${
     servico.codigo_nbs ? `<cNBS>${servico.codigo_nbs}</cNBS>` : ""
   }</cServ></serv><valores><vServPrest><vServ>${valor}</vServ></vServPrest><trib><tribMun><tribISSQN>${tribISSQN}</tribISSQN><tpRetISSQN>${retISSQN}</tpRetISSQN>${aliquota}</tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>`;
 }
@@ -265,7 +283,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.2.0", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.0", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
@@ -305,6 +323,10 @@ app.post("/nfse/emitir", async (req, res) => {
     const ambiente = Object.keys(AMBIENTES).includes(body.ambiente) ? body.ambiente : "restrita";
     const cert = certDoPedido(body.certificado);
 
+    try {
+      const resumo = { ambiente, empresa: body.empresa, nota: body.nota, tomador: body.tomador, servico: body.servico, valores: body.valores };
+      console.log("EMITIR", JSON.stringify(resumo));
+    } catch (e) {}
     const xml = montarDps({ ...body, tpAmb: ambiente.startsWith("producao") ? "1" : "2" });
     const assinado = assinarDps(xml, cert);
     const pacote = zlib.gzipSync(Buffer.from(assinado, "utf8")).toString("base64");
