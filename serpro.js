@@ -231,6 +231,50 @@ router.post("/serpro/das-mei", async (req, res) => {
   }
 });
 
+// Situacao do DAS: consulta cada competencia e diz se ha guia em aberto
+router.post("/serpro/das-situacao", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const comps = Array.isArray(body.competencias) ? body.competencias : [body.periodoApuracao].filter(Boolean);
+    if (!comps.length) return res.status(400).json({ ok: false, erro: "informe competencias" });
+    const situacoes = [];
+    for (const comp of comps) {
+      const per = periodo(comp);
+      const r = await integra({
+        endpoint: "Emitir",
+        idSistema: "PGMEI",
+        idServico: "GERARDASPDF21",
+        dados: { periodoApuracao: per },
+        contribuinte: body.cnpj,
+        certificado: body.certificado,
+        credenciais: body.credenciais,
+      });
+      const lista = Array.isArray(r.dados) ? r.dados : [];
+      const det = [];
+      lista.forEach((item) => {
+        const d = Array.isArray(item.detalhamento) ? item.detalhamento : item.detalhamento ? [item.detalhamento] : [];
+        d.forEach((x) => det.push(x));
+      });
+      const textos = (r.mensagens || []).map((m) => String(m.texto || "").toLowerCase()).join(" | ");
+      const semDebito = /nao optante|não optante|nao existe|não existe|nao ha|não há|quitad|ja pag|já pag|pago|sem debito|sem débito|inexistente/.test(textos);
+      let status = "indefinido";
+      if (det.length) status = "aberto";
+      else if (semDebito) status = "pago";
+      situacoes.push({
+        competencia: per,
+        status,
+        numero_documento: det[0] ? det[0].numeroDocumento : null,
+        data_vencimento: det[0] ? det[0].dataVencimento : null,
+        valores: det[0] ? det[0].valores || null : null,
+        mensagens: r.mensagens || [],
+      });
+    }
+    res.json({ ok: true, situacoes });
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
 router.post("/serpro/das-simples", async (req, res) => {
   try {
     const body = req.body || {};

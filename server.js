@@ -21,6 +21,8 @@ const zlib = require("zlib");
 const crypto = require("crypto");
 const forge = require("node-forge");
 const PDFDocument = require("pdfkit");
+let QRCode = null;
+try { QRCode = require("qrcode"); } catch (e) {}
 
 const app = express();
 app.use(express.json({ limit: "12mb" }));
@@ -486,100 +488,120 @@ function fmtChave(chave) {
 }
 
 function desenharDanfse(doc, d) {
-  const W = doc.page.width, M = 42, CW = W - M * 2;
-  const CYAN = "#00D5FF", INK = "#0A0E14", GREY = "#6A7A8B", LINE = "#E6EBF2";
+  const W = doc.page.width, H = doc.page.height;
+  const M = 28, CW = W - M * 2;
+  const INK = "#000000", GREY = "#444444", LINE = "#000000", LIGHT = "#EEEEEE";
+  let y = M;
 
-  // cabecalho
-  doc.rect(0, 0, W, 108).fill(INK);
-  try {
-    doc.image(Buffer.from(LOGO_PNG_B64, "base64"), M, 26, { height: 56 });
-  } catch (e) {}
-  doc.fillColor("#FFFFFF").font("Helvetica-Bold").fontSize(14).text("Markes Evolution", M + 72, 34);
-  doc.fillColor(CYAN).font("Helvetica").fontSize(7.5).text("NOTA FISCAL DE SERVIÇO", M + 72, 54, { characterSpacing: 2 });
-  doc.fillColor(CYAN).font("Helvetica-Bold").fontSize(26).text(d.nNFSe || "-", W - M - 120, 30, { width: 120, align: "right" });
-  doc.fillColor("#7C8B9E").font("Helvetica").fontSize(7).text("NFS-e  ·  SÉRIE " + (d.serie || "1"), W - M - 120, 62, { width: 120, align: "right", characterSpacing: 1.2 });
-  doc.rect(0, 108, W, 3).fill(CYAN);
-
-  let y = 132;
-  doc.fillColor("#0B7A4B").font("Helvetica-Bold").fontSize(7.5).text("AUTORIZADA", M, y, { characterSpacing: 1 });
-  doc.fillColor(GREY).font("Helvetica").fontSize(8).text(
-    `Emitida em ${fmtDataHora(d.dhEmi)} · Processada pela Sefin Nacional em ${fmtDataHora(d.dhProc)}`, M + 78, y);
-  y += 26;
-
-  function titulo(t) {
-    doc.fillColor(INK).font("Helvetica-Bold").fontSize(7.5).text(t.toUpperCase(), M, y, { characterSpacing: 1.8 });
-    y += 12;
-    doc.moveTo(M, y).lineTo(M + CW, y).lineWidth(1.2).strokeColor(INK).stroke();
-    y += 12;
+  function caixa(x, yy, w, h, titulo) {
+    doc.rect(x, yy, w, h).lineWidth(0.7).strokeColor(LINE).stroke();
+    if (titulo) {
+      doc.rect(x, yy, w, 11).fill(LIGHT);
+      doc.rect(x, yy, w, 11).lineWidth(0.7).strokeColor(LINE).stroke();
+      doc.fillColor(INK).font("Helvetica-Bold").fontSize(6).text(titulo.toUpperCase(), x + 3, yy + 3.5, { characterSpacing: 0.4, width: w - 6 });
+    }
   }
-  function cards(pares) {
-    const gap = 12, w = (CW - gap) / 2;
-    let hmax = 0;
-    pares.forEach(([t, n, sub], i) => {
-      const x = M + i * (w + gap);
-      const h = 58;
-      hmax = Math.max(hmax, h);
-      doc.roundedRect(x, y, w, h, 6).fillAndStroke("#F7F9FC", LINE);
-      doc.fillColor(GREY).font("Helvetica").fontSize(6.5).text(t.toUpperCase(), x + 12, y + 10, { characterSpacing: 1.2, width: w - 24 });
-      doc.fillColor(INK).font("Helvetica-Bold").fontSize(9.5).text(n || "-", x + 12, y + 24, { width: w - 24, ellipsis: true });
-      if (sub) doc.fillColor("#4A5866").font("Helvetica").fontSize(7.5).text(sub, x + 12, y + 38, { width: w - 24 });
-    });
-    y += hmax + 16;
+  function par(x, yy, w, rotulo, valor, larguraValor) {
+    doc.fillColor(GREY).font("Helvetica").fontSize(5.2).text(rotulo, x + 3, yy, { width: w - 6 });
+    doc.fillColor(INK).font("Helvetica").fontSize(6.8).text(valor || "-", x + 3, yy + 6, { width: (larguraValor || w) - 6, ellipsis: true });
+  }
+  function secao(t) {
+    doc.fillColor(INK).font("Helvetica-Bold").fontSize(6.4).text(t.toUpperCase(), M, y, { characterSpacing: 0.6 });
+    y += 8;
+    doc.moveTo(M, y).lineTo(M + CW, y).lineWidth(0.8).strokeColor(INK).stroke();
+    y += 5;
   }
 
-  titulo("Prestador do serviço");
-  cards([
-    ["Razão social", d.emitNome || "-", `CNPJ ${fmtCnpj(d.emitCnpj)}`],
-    ["Endereço", `${d.emitMun || ""} / ${d.emitUf || ""}`, `${d.emitLgr || ""}, ${d.emitNro || ""} - ${d.emitBairro || ""} · CEP ${fmtCep(d.emitCep)}`],
-  ]);
+  // ---------- cabecalho oficial ----------
+  doc.rect(M, y, CW, 34).lineWidth(0.8).strokeColor(LINE).stroke();
+  doc.fillColor(INK).font("Helvetica-Bold").fontSize(11).text("DANFSE", M + 5, y + 5);
+  doc.font("Helvetica").fontSize(5.6).text("DOCUMENTO AUXILIAR DA NOTA FISCAL DE SERVIÇO ELETRÔNICA", M + 5, y + 17, { width: 250 });
+  doc.font("Helvetica-Bold").fontSize(5.6).text("NFS-e", M + 5, y + 25);
+  doc.font("Helvetica").fontSize(5.6).text(`Número ${d.nNFSe || "-"}   Série ${d.serie || "1"}`, M + 28, y + 25);
 
-  titulo("Tomador do serviço");
-  cards([
-    ["Nome", d.tomaNome || "Consumidor não identificado", d.tomaDoc ? `CPF/CNPJ ${fmtCpf(d.tomaDoc)}` : ""],
-    ["Município de incidência", `${d.xLocIncid || d.xLocEmi || ""} / MG`, `Competência ${d.dCompet || ""} · Local da prestação: ${d.xLocPrestacao || ""}`],
-  ]);
+  doc.font("Helvetica").fontSize(5.4).text("MUNICÍPIO", M + 262, y + 4, { width: 130 });
+  doc.font("Helvetica-Bold").fontSize(7).text(`${d.xLocEmi || "-"} / ${d.emitUf || "MG"}`, M + 262, y + 9, { width: 130 });
+  doc.font("Helvetica").fontSize(5.4).text("AMBIENTE", M + 262, y + 18, { width: 60 });
+  doc.font("Helvetica-Bold").fontSize(6).text("PRODUÇÃO", M + 262, y + 23, { width: 60 });
+  doc.font("Helvetica").fontSize(5.4).text("SITUAÇÃO", M + 320, y + 18, { width: 70 });
+  doc.font("Helvetica-Bold").fontSize(6).text(["100","101","107"].includes(String(d.cStat)) ? "AUTORIZADA" : (d.cStat ? `cStat ${d.cStat}` : "AUTORIZADA"), M + 320, y + 23, { width: 70 });
 
-  titulo("Serviço prestado");
-  const descH = 34;
-  doc.roundedRect(M, y, CW, descH, 6).fill("#F7F9FC");
-  doc.rect(M, y, 3, descH).fill(CYAN);
-  doc.fillColor("#2A3644").font("Helvetica").fontSize(9).text(d.xDescServ || "-", M + 14, y + 8, { width: CW - 28, height: 16, ellipsis: true });
-  doc.fillColor(GREY).font("Helvetica").fontSize(7).text(`Código de tributação nacional ${d.cTribNac || "-"}`, M + 14, y + 22, { width: CW - 28 });
-  y += descH + 20;
+  // QR Code de consulta publica
+  if (d.qrBuf) {
+    try { doc.image(d.qrBuf, M + CW - 36, y + 3, { width: 28, height: 28 }); } catch (e) {}
+  }
+  y += 38;
 
-  titulo("Valores");
-  const linhas = [
-    ["Valor do serviço", fmtMoeda(d.vServ)],
-    ["Deduções", fmtMoeda(0)],
-    ["ISS", d.issRetido ? "Retido na fonte" : "Não retido"],
-  ];
-  linhas.forEach(([k, v]) => {
-    doc.fillColor(GREY).font("Helvetica").fontSize(9).text(k, M, y, { width: CW / 2 });
-    doc.fillColor(INK).font("Helvetica-Bold").fontSize(9).text(v, M + CW / 2, y, { width: CW / 2, align: "right" });
-    y += 16;
-    doc.moveTo(M, y - 4).lineTo(M + CW, y - 4).lineWidth(0.6).strokeColor(LINE).stroke();
-  });
-  doc.moveTo(M, y + 2).lineTo(M + CW, y + 2).lineWidth(1.4).strokeColor(INK).stroke();
-  y += 10;
-  doc.fillColor(INK).font("Helvetica-Bold").fontSize(10.5).text("Valor líquido", M, y, { width: CW / 2 });
-  doc.fillColor(INK).font("Helvetica-Bold").fontSize(13).text(fmtMoeda(d.vLiq || d.vServ), M + CW / 2, y - 2, { width: CW / 2, align: "right" });
+  // chave de acesso
+  doc.rect(M, y, CW, 15).lineWidth(0.8).strokeColor(LINE).stroke();
+  doc.fillColor(GREY).font("Helvetica").fontSize(5.2).text("CHAVE DE ACESSO DA NFS-e", M + 3, y + 2, { characterSpacing: 0.4 });
+  doc.fillColor(INK).font("Courier-Bold").fontSize(7.4).text(fmtChave(d.chave), M + 3, y + 7, { characterSpacing: 0.2 });
+  doc.fillColor(GREY).font("Helvetica").fontSize(5).text("Consulte a autenticidade em www.nfse.gov.br/consultapublica", M + CW - 150, y + 3, { width: 147, align: "right" });
+  y += 19;
+
+  // ---------- prestador ----------
+  secao("Prestador de serviços");
+  caixa(M, y, CW, 30);
+  par(M + 3, y + 3, CW * 0.55, "Razão social / Nome", d.emitNome);
+  par(M + CW * 0.57, y + 3, CW * 0.2, "CNPJ", fmtCnpj(d.emitCnpj));
+  par(M + CW * 0.78, y + 3, CW * 0.2, "Inscrição municipal", d.emitIM || "Não informada");
+  par(M + 3, y + 17, CW * 0.55, "Endereço", `${d.emitLgr || ""}, ${d.emitNro || ""} - ${d.emitBairro || ""}`);
+  par(M + CW * 0.57, y + 17, CW * 0.2, "Município / UF", `${d.emitMun || "-"} / ${d.emitUf || "MG"}`);
+  par(M + CW * 0.78, y + 17, CW * 0.2, "CEP", fmtCep(d.emitCep));
   y += 34;
 
-  // chave
-  const kbH = 52;
-  doc.roundedRect(M, y, CW, kbH, 8).fill(INK);
-  doc.fillColor("#7C8B9E").font("Helvetica").fontSize(6.5).text("CHAVE DE ACESSO", M + 16, y + 10, { characterSpacing: 1.6 });
-  doc.fillColor(CYAN).font("Courier-Bold").fontSize(9.5).text(fmtChave(d.chave), M + 16, y + 24, { width: CW - 32, characterSpacing: 0.6 });
-  y += kbH + 10;
-  doc.fillColor(GREY).font("Helvetica").fontSize(7).text(
-    `Consulte a autenticidade em www.nfse.gov.br/consultapublica · Documento nº ${d.nDFSe || "-"}`, M, y);
+  // ---------- tomador ----------
+  secao("Tomador de serviços");
+  caixa(M, y, CW, 30);
+  par(M + 3, y + 3, CW * 0.55, "Nome / Razão social", d.tomaNome || "Consumidor não identificado");
+  par(M + CW * 0.57, y + 3, CW * 0.4, "CPF / CNPJ", d.tomaDoc ? fmtCpf(d.tomaDoc) : "Não informado");
+  par(M + 3, y + 17, CW * 0.55, "Endereço", d.tomaEnd || "Não informado");
+  par(M + CW * 0.57, y + 17, CW * 0.2, "Município / UF", d.tomaMun || "-");
+  par(M + CW * 0.78, y + 17, CW * 0.2, "E-mail", d.tomaEmail || "Não informado");
+  y += 34;
 
-  // rodape
-  const fy = doc.page.height - 64;
-  doc.moveTo(M, fy).lineTo(M + CW, fy).lineWidth(0.6).strokeColor(LINE).stroke();
-  doc.fillColor("#8B98A8").font("Helvetica").fontSize(6.5).text(
-    `${d.emitNome || ""} · CNPJ ${fmtCnpj(d.emitCnpj)} · financeiromarkesevolution@gmail.com`, M, fy + 8, { width: CW - 60 });
-  doc.text("Página 1 de 1", M + CW - 60, fy + 8, { width: 60, align: "right" });
+  // ---------- servico ----------
+  secao("Serviço prestado");
+  caixa(M, y, CW, 38);
+  par(M + 3, y + 3, CW * 0.28, "Código de tributação nacional", d.cTribNac || "-");
+  par(M + CW * 0.3, y + 3, CW * 0.22, "Competência", d.dCompet || "-");
+  par(M + CW * 0.53, y + 3, CW * 0.45, "Local da prestação", `${d.xLocPrestacao || d.xLocEmi || "-"} / ${d.emitUf || "MG"}`);
+  par(M + 3, y + 17, CW * 0.94, "Discriminação dos serviços", d.xDescServ || "-");
+  doc.fillColor(GREY).font("Helvetica").fontSize(5.2).text("Tributos aproximados (Lei 12.741/2012): conforme informado pelo prestador", M + 3, y + 30, { width: CW - 6 });
+  y += 42;
+
+  // ---------- valores ----------
+  secao("Valores e tributação");
+  const linhas = [
+    ["Valor do serviço", fmtMoeda(d.vServ)],
+    ["Deduções / descontos", fmtMoeda(0)],
+    ["Base de cálculo", fmtMoeda(d.vServ)],
+    ["ISS", d.issRetido ? "Retido na fonte" : "Não retido"],
+    ["Valor líquido da NFS-e", fmtMoeda(d.vLiq || d.vServ)],
+  ];
+  const hTot = linhas.length * 11 + 4;
+  caixa(M, y, CW * 0.6, hTot);
+  let yy = y + 3;
+  linhas.forEach(([k, v], i) => {
+    const ultima = i === linhas.length - 1;
+    doc.fillColor(GREY).font("Helvetica").fontSize(6).text(k, M + 3, yy, { width: CW * 0.4 });
+    doc.fillColor(INK).font(ultima ? "Helvetica-Bold" : "Helvetica").fontSize(ultima ? 7.4 : 6.8).text(v, M + CW * 0.4, yy - (ultima ? 1 : 0), { width: CW * 0.2 - 6, align: "right" });
+    yy += 11;
+  });
+  caixa(M + CW * 0.62, y, CW * 0.38, hTot, "Totais");
+  par(M + CW * 0.62 + 3, y + 14, CW * 0.38, "Valor total da NFS-e", fmtMoeda(d.vLiq || d.vServ));
+  par(M + CW * 0.62 + 3, y + 30, CW * 0.38, "Data de emissão", fmtDataHora(d.dhEmi));
+  y += hTot + 6;
+
+  // ---------- rodape ----------
+  const fy = H - 52;
+  doc.moveTo(M, fy).lineTo(M + CW, fy).lineWidth(0.7).strokeColor(INK).stroke();
+  doc.fillColor(GREY).font("Helvetica").fontSize(5.2).text(
+    "Documento gerado eletronicamente pelo padrão nacional da NFS-e (Sefin Nacional). A autenticidade pode ser confirmada informando a chave de acesso no portal www.nfse.gov.br.",
+    M, fy + 4, { width: CW - 90 });
+  doc.fillColor(GREY).font("Helvetica").fontSize(5.2).text(
+    `Processada em ${fmtDataHora(d.dhProc)} · nDFSe ${d.nDFSe || "-"}`, M, fy + 16, { width: CW - 90 });
+  doc.fillColor(INK).font("Helvetica-Bold").fontSize(5.6).text("Página 1 de 1", M + CW - 80, fy + 4, { width: 80, align: "right" });
 }
 
 app.post("/nfse/xml", async (req, res) => {
@@ -643,7 +665,12 @@ app.post("/nfse/pdf", async (req, res) => {
       vLiq: campo(campo(xml, "valores") ? bloco(xml, "valores") : "", "vLiq"),
       issRetido: (campo(bloco(xml, "tribMun"), "tpRetISSQN") || "1") !== "1",
     };
-    const doc = new PDFDocument({ size: "A4", margin: 0, info: { Title: `DANFSe NFS-e ${dados.nNFSe}`, Author: "Markes Evolution" } });
+    try {
+      if (QRCode) {
+        dados.qrBuf = await QRCode.toBuffer(`https://www.nfse.gov.br/consultapublica?chave=${dados.chave || chave}`, { margin: 0, width: 160 });
+      }
+    } catch (e) {}
+    const doc = new PDFDocument({ size: "A4", margin: 0, info: { Title: `DANFSe NFS-e ${dados.nNFSe}`, Author: "NFS-e Nacional" } });
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `inline; filename="DANFSe-NFSe-${dados.nNFSe || chave}.pdf"`);
     doc.pipe(res);
