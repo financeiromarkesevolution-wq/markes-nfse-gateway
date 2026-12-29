@@ -300,7 +300,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.2", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.3", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
@@ -355,6 +355,20 @@ app.post("/nfse/emitir", async (req, res) => {
     for (let tentativa = 0; tentativa < 8; tentativa++) {
       const dados = { ...body, tpAmb, nota: { ...(body.nota || {}), numero } };
       const xml = montarDps(dados);
+
+      // se o numero da DPS ja foi usado na Sefin, passa para o proximo
+      try {
+        const idDps = xml.match(/<infDPS Id="([^"]+)"/)[1].replace(/^DPS/, "");
+        const chk = await chamar(ambiente, "GET", "/dps/" + idDps, null, cert);
+        if (chk.status === 200) {
+          console.log("numero " + numero + " ja existe na Sefin, tentando " + (numero + 1));
+          numero += 1;
+          continue;
+        }
+      } catch (e) {
+        console.log("falha ao consultar DPS " + numero + ": " + e.message);
+      }
+
       const assinado = assinarDps(xml, cert);
       const pacote = zlib.gzipSync(Buffer.from(assinado, "utf8")).toString("base64");
       const r = await chamar(ambiente, "POST", "/nfse", { dpsXmlGZipB64: pacote }, cert);
@@ -391,6 +405,25 @@ app.post("/nfse/emitir", async (req, res) => {
       erros: (ultima.body && ultima.body.erros) || [],
       retorno: ultima.body,
     });
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
+app.get("/nfse/dps/:id", async (req, res) => {
+  try {
+    const { ambiente = "producao" } = req.query;
+    const cert = certDoPedido(req.query);
+    const id = String(req.params.id || "").replace(/^DPS/, "");
+    const r = await chamar(ambiente, "GET", `/dps/${id}`, null, cert);
+    if (r.status === 200 && r.body && r.body.chaveAcesso) {
+      const nota = await chamar(ambiente, "GET", `/nfse/${r.body.chaveAcesso}`, null, cert);
+      const xmlNota = nota.body && nota.body.nfseXmlGZipB64
+        ? zlib.gunzipSync(Buffer.from(nota.body.nfseXmlGZipB64, "base64")).toString("utf8")
+        : null;
+      return res.json({ ok: true, existe: true, chave_acesso: r.body.chaveAcesso, processado_em: r.body.dataHoraProcessamento, xml_nota: xmlNota });
+    }
+    res.json({ ok: true, existe: false, retorno: r.body });
   } catch (e) {
     res.status(500).json({ ok: false, erro: e.message });
   }
