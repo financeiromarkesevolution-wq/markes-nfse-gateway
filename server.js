@@ -41,6 +41,7 @@ const AMBIENTES = {
   producao_api: "https://sefin.nfse.gov.br/API/SefinNacional",
 };
 
+const NS_NFSE = "http://www.sped.fazenda.gov.br/nfse";
 const DS = "http://www.w3.org/2000/09/xmldsig#";
 const C14N = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
 const ENVELOPED = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
@@ -300,7 +301,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.4", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.5", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
@@ -444,18 +445,65 @@ app.get("/nfse/:chave", async (req, res) => {
   }
 });
 
+function agoraComFuso() {
+  const d = new Date(Date.now() - 3 * 3600 * 1000);
+  return d.toISOString().slice(0, 19) + "-03:00";
+}
+
+/* evento de cancelamento no leiaute 1.02: Id = PRE + chave + 101101,
+   dados do evento no grupo e101101, assinatura sobre o infPedReg */
+function montarEventoCancelamento(chave, cert, motivo, codigoMotivo) {
+  const id = "PRE" + chave + "101101";
+  const inf =
+    `<infPedReg Id="${id}">` +
+    `<tpAmb>1</tpAmb>` +
+    `<verAplic>MarkesFiscal_1.3.5</verAplic>` +
+    `<dhEvento>${agoraComFuso()}</dhEvento>` +
+    `<CNPJAutor>${cert.cnpj}</CNPJAutor>` +
+    `<chNFSe>${chave}</chNFSe>` +
+    `<e101101><xDesc>Cancelamento de NFS-e</xDesc>` +
+    `<cMotivo>${codigoMotivo}</cMotivo>` +
+    `<xMotivo>${esc(motivo)}</xMotivo></e101101>` +
+    `</infPedReg>`;
+
+  const infCanon = `<infPedReg xmlns="${NS_NFSE}"${inf.slice("<infPedReg".length)}`;
+  const digest = crypto.createHash("sha256").update(infCanon, "utf8").digest("base64");
+  const signedInfo =
+    `<SignedInfo xmlns="${DS}">` +
+    `<CanonicalizationMethod Algorithm="${C14N}"></CanonicalizationMethod>` +
+    `<SignatureMethod Algorithm="${RSA_SHA256}"></SignatureMethod>` +
+    `<Reference URI="#${id}">` +
+    `<Transforms><Transform Algorithm="${ENVELOPED}"></Transform>` +
+    `<Transform Algorithm="${C14N}"></Transform></Transforms>` +
+    `<DigestMethod Algorithm="${SHA256}"></DigestMethod>` +
+    `<DigestValue>${digest}</DigestValue></Reference></SignedInfo>`;
+  const assinatura = crypto.createSign("RSA-SHA256").update(signedInfo, "utf8").sign(cert.chavePem, "base64");
+  const bloco =
+    `<Signature xmlns="${DS}">${signedInfo}` +
+    `<SignatureValue>${assinatura}</SignatureValue>` +
+    `<KeyInfo><X509Data><X509Certificate>${cert.certDerB64}</X509Certificate></X509Data></KeyInfo></Signature>`;
+
+  return `<?xml version="1.0" encoding="UTF-8"?><pedRegEvento xmlns="${NS_NFSE}" versao="1.02">${inf}${bloco}</pedRegEvento>`;
+}
+
 app.post("/nfse/cancelar", async (req, res) => {
   try {
-    const { ambiente = "restrita", chave, motivo, codigo_motivo = "1" } = req.body || {};
+    const { ambiente = "producao", chave, motivo, codigo_motivo = "1" } = req.body || {};
     const cert = certDoPedido(req.body.certificado);
-    const evento = {
-      pedRegEvento: {
-        versao: "1.02",
-        infPedReg: { chNFSe: chave, tpEvento: "101101", cMotivo: codigo_motivo, xMotivo: motivo },
-      },
-    };
-    const r = await chamar(ambiente, "POST", `/nfse/${chave}/eventos`, evento, cert);
-    res.status(r.status).json(r.body);
+    const texto = String(motivo || "").trim();
+    if (texto.length < 15) {
+      return res.status(400).json({ ok: false, erro: "o motivo do cancelamento precisa ter pelo menos 15 caracteres" });
+    }
+    const xml = montarEventoCancelamento(chave, cert, texto, String(codigo_motivo));
+    const pacote = zlib.gzipSync(Buffer.from(xml, "utf8")).toString("base64");
+    const r = await chamar(ambiente, "POST", `/nfse/${chave}/eventos`, { pedidoRegistroEventoXmlGZipB64: pacote }, cert);
+    const corpo = r.body || {};
+    const aceito = r.status >= 200 && r.status < 300;
+    let xmlEvento = null;
+    if (aceito && corpo.eventoXmlGZipB64) {
+      try { xmlEvento = zlib.gunzipSync(Buffer.from(corpo.eventoXmlGZipB64, "base64")).toString("utf8"); } catch (e) {}
+    }
+    res.status(r.status).json({ ok: aceito, chave, ambiente, evento: xmlEvento, retorno: corpo });
   } catch (e) {
     res.status(500).json({ ok: false, erro: e.message });
   }
