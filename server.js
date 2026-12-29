@@ -582,6 +582,25 @@ function desenharDanfse(doc, d) {
   doc.text("Página 1 de 1", M + CW - 60, fy + 8, { width: 60, align: "right" });
 }
 
+app.post("/nfse/xml", async (req, res) => {
+  try {
+    const { ambiente = "producao", chave } = req.body || {};
+    if (!chave) return res.status(400).json({ ok: false, erro: "chave obrigatoria" });
+    const cert = certDoPedido((req.body || {}).certificado || req.body || {});
+    const r = await chamar(ambiente, "GET", `/nfse/${chave}`, null, cert);
+    const corpo = r.body || {};
+    if (!corpo.nfseXmlGZipB64) {
+      return res.status(r.status && r.status >= 400 ? r.status : 502).json({ ok: false, erro: "nota nao encontrada na Sefin", retorno: corpo });
+    }
+    const xml = zlib.gunzipSync(Buffer.from(corpo.nfseXmlGZipB64, "base64")).toString("utf-8");
+    res.setHeader("Content-Type", "application/xml; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="NFS-e-${chave}.xml"`);
+    res.send(xml);
+  } catch (e) {
+    res.status(500).json({ ok: false, erro: e.message });
+  }
+});
+
 app.post("/nfse/pdf", async (req, res) => {
   try {
     const { ambiente = "producao", chave } = req.body || {};
