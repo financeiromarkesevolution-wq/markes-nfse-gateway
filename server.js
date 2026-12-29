@@ -166,7 +166,10 @@ function montarDps(dados) {
   const optante = Number(empresa.op_simples_nacional ?? PREST_PADRAO.op_simples_nacional); // 1 nao, 2 MEI, 3 ME/EPP
   const regimeEspecial = Number(empresa.regime_especial ?? PREST_PADRAO.regime_especial);
 
-  const tomaDoc = soDigitos(tomador.documento || tomador.cpf_cnpj || tomador.document || tomador.cnpj_cpf || "");
+  let tomaDoc = soDigitos(
+    tomador.documento || tomador.cpf_cnpj || tomador.document || tomador.cnpj_cpf ||
+    tomador.cpf || tomador.cnpj || tomador.cpfCnpj || ""
+  );
   const tomaTag = tomaDoc.length === 14 ? "CNPJ" : "CPF";
   const tomaTagDest = tomaDoc.length === 14 ? "CNPJ" : "CPF";
 
@@ -193,7 +196,7 @@ function montarDps(dados) {
   )}</serie><nDPS>${Number(nota.numero || 1)}</nDPS><dCompet>${dCompet}</dCompet><tpEmit>1</tpEmit><finNFSe>0</finNFSe><cLocEmi>${ibge}</cLocEmi><prest><CNPJ>${cnpj}</CNPJ>${imPrest}<regTrib><opSimpNac>${optante}</opSimpNac><regEspTrib>${regimeEspecial}</regEspTrib></regTrib></prest><toma><${tomaTag}>${tomaDoc}</${tomaTag}><xNome>${esc(
     tomador.nome || tomador.name || tomador.razao_social || tomador.nome_completo || ""
   )}</xNome></toma><indDest>0</indDest><serv><locPrest><cLocPrestacao>${ibge}</cLocPrestacao></locPrest><cServ><cTribNac>${
-    (servico.codigo_tributacao_nacional || servico.fiscal_code)
+    (servico.codigo_tributacao_nacional || servico.codigo_tributacao || servico.fiscal_code || "170601")
   }</cTribNac><xDescServ>${esc(servico.descricao || servico.fiscal_description || "Prestacao de servicos")}</xDescServ>${
     servico.codigo_nbs ? `<cNBS>${servico.codigo_nbs}</cNBS>` : ""
   }</cServ></serv><valores><vServPrest><vServ>${valor}</vServ></vServPrest><trib><tribMun><tribISSQN>${tribISSQN}</tribISSQN><tpRetISSQN>${retISSQN}</tpRetISSQN>${aliquota}</tribMun><totTrib><indTotTrib>0</indTotTrib></totTrib></trib></valores></infDPS></DPS>`;
@@ -297,7 +300,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.1", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.2", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
@@ -331,6 +334,8 @@ app.post("/debug/dps", (req, res) => {
   }
 });
 
+let ultimoNumeroOk = Number(process.env.NFSE_ULTIMO_NUMERO || 0);
+
 app.post("/nfse/emitir", async (req, res) => {
   try {
     const body = req.body || {};
@@ -341,29 +346,50 @@ app.post("/nfse/emitir", async (req, res) => {
       const resumo = { ambiente, empresa: body.empresa, nota: body.nota, tomador: body.tomador, servico: body.servico, valores: body.valores };
       console.log("EMITIR", JSON.stringify(resumo));
     } catch (e) {}
-    const xml = montarDps({ ...body, tpAmb: ambiente.startsWith("producao") ? "1" : "2" });
-    const assinado = assinarDps(xml, cert);
-    const pacote = zlib.gzipSync(Buffer.from(assinado, "utf8")).toString("base64");
 
-    const r = await chamar(ambiente, "POST", "/nfse", { dpsXmlGZipB64: pacote }, cert);
+    const tpAmb = ambiente.startsWith("producao") ? "1" : "2";
+    const pedido = Number((body.nota && body.nota.numero) || 1);
+    let numero = Math.max(pedido, ultimoNumeroOk + 1);
+    let ultima = null;
 
-    if (r.status === 201 && r.body && r.body.nfseXmlGZipB64) {
-      const notaXml = zlib.gunzipSync(Buffer.from(r.body.nfseXmlGZipB64, "base64")).toString("utf8");
-      return res.json({
-        ok: true,
-        ambiente,
-        chave_acesso: r.body.chaveAcesso,
-        id_dps: r.body.idDps,
-        processado_em: r.body.dataHoraProcessamento,
-        xml_nota: notaXml,
-      });
+    for (let tentativa = 0; tentativa < 8; tentativa++) {
+      const dados = { ...body, tpAmb, nota: { ...(body.nota || {}), numero } };
+      const xml = montarDps(dados);
+      const assinado = assinarDps(xml, cert);
+      const pacote = zlib.gzipSync(Buffer.from(assinado, "utf8")).toString("base64");
+      const r = await chamar(ambiente, "POST", "/nfse", { dpsXmlGZipB64: pacote }, cert);
+      ultima = r;
+
+      if (r.status === 201 && r.body && r.body.nfseXmlGZipB64) {
+        const notaXml = zlib.gunzipSync(Buffer.from(r.body.nfseXmlGZipB64, "base64")).toString("utf8");
+        ultimoNumeroOk = numero;
+        return res.json({
+          ok: true,
+          ambiente,
+          numero,
+          serie: (body.nota && body.nota.serie) || "1",
+          chave_acesso: r.body.chaveAcesso,
+          id_dps: r.body.idDps,
+          processado_em: r.body.dataHoraProcessamento,
+          xml_nota: notaXml,
+        });
+      }
+
+      const texto = JSON.stringify(r.body || {});
+      if (/E0014|já utilizad|ja utilizad|duplicidade/i.test(texto)) {
+        console.log("numero " + numero + " ja usado, tentando " + (numero + 1));
+        numero += 1;
+        continue;
+      }
+      break;
     }
-    res.status(r.status === 201 ? 400 : r.status).json({
+
+    res.status(ultima.status === 201 ? 400 : ultima.status).json({
       ok: false,
       ambiente,
-      status: r.status,
-      erros: (r.body && r.body.erros) || [],
-      retorno: r.body,
+      status: ultima.status,
+      erros: (ultima.body && ultima.body.erros) || [],
+      retorno: ultima.body,
     });
   } catch (e) {
     res.status(500).json({ ok: false, erro: e.message });
