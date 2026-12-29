@@ -300,7 +300,7 @@ function chamar(ambiente, metodo, caminho, corpo, cert) {
 /* rotas                                                               */
 /* ------------------------------------------------------------------ */
 app.get("/health", (_req, res) =>
-  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.3", ambientes: Object.keys(AMBIENTES) })
+  res.json({ ok: true, servico: "markes-fiscal-gateway", versao: "1.3.4", ambientes: Object.keys(AMBIENTES) })
 );
 
 app.post("/certificado/validar", (req, res) => {
@@ -410,11 +410,12 @@ app.post("/nfse/emitir", async (req, res) => {
   }
 });
 
-app.get("/nfse/dps/:id", async (req, res) => {
+async function consultarDps(req, res) {
   try {
-    const { ambiente = "producao" } = req.query;
-    const cert = certDoPedido(req.query);
-    const id = String(req.params.id || "").replace(/^DPS/, "");
+    const fonte = { ...(req.query || {}), ...(req.body || {}) };
+    const ambiente = Object.keys(AMBIENTES).includes(fonte.ambiente) ? fonte.ambiente : "producao";
+    const cert = certDoPedido(fonte.certificado);
+    const id = String(fonte.id_dps || fonte.idDps || fonte.id || (req.params && req.params.id) || "").replace(/^DPS/, "");
     const r = await chamar(ambiente, "GET", `/dps/${id}`, null, cert);
     if (r.status === 200 && r.body && r.body.chaveAcesso) {
       const nota = await chamar(ambiente, "GET", `/nfse/${r.body.chaveAcesso}`, null, cert);
@@ -427,7 +428,10 @@ app.get("/nfse/dps/:id", async (req, res) => {
   } catch (e) {
     res.status(500).json({ ok: false, erro: e.message });
   }
-});
+}
+
+app.get("/nfse/dps/:id", consultarDps);
+app.post("/nfse/dps/consulta", consultarDps);
 
 app.get("/nfse/:chave", async (req, res) => {
   try {
